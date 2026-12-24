@@ -4,9 +4,9 @@
 namespace App\Services;
 
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
-use Illuminate\Support\Collection;
 
 class ProductPriceHistoryService
 {
@@ -34,7 +34,7 @@ class ProductPriceHistoryService
         DB::transaction(function () use ($sku, $price, $currency) {
             $now = now();
 
-            DB::table('product_prices')->insertOrIgnore([
+            $inserted = DB::table('product_prices')->insertOrIgnore([
                 'sku' => $sku,
                 'price' => $price,
                 'currency' => $currency,
@@ -51,6 +51,20 @@ class ProductPriceHistoryService
                 throw new ModelNotFoundException(
                     'Unable to retrieve product price.'
                 );
+            }
+
+            if ($inserted > 0) {
+                DB::table('product_price_histories')->insert([
+                    'product_price_id' => $product->id,
+                    'old_price' => null,
+                    'new_price' => $price,
+                    'currency' => $currency,
+                    'changed_at' => $now,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+
+                return;
             }
 
             if (
@@ -116,12 +130,16 @@ class ProductPriceHistoryService
 
     private function normalizePrice(string $price): string
     {
-        if (! preg_match('/\A\d{1,10}(?:\.\d{1,2})?\z/', $price)) {
+        if (! preg_match('/\A(\d{1,10})(?:\.(\d{1,2}))?\z/', $price, $matches)) {
             throw new InvalidArgumentException(
                 'Price must be a non-negative decimal with up to two decimal places.'
             );
         }
 
-        return number_format((float) $price, 2, '.', '');
+        return $matches[1] . '.' . str_pad(
+            $matches[2] ?? '',
+            2,
+            '0'
+        );
     }
 }
