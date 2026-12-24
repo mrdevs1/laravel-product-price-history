@@ -1,145 +1,128 @@
-
 <?php
 
-namespace App\Services;
+namespace Tests\Feature;
 
+use App\Services\ProductPriceHistoryService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
-use Illuminate\Support\Collection;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Tests\TestCase;
 
-class ProductPriceHistoryService
+class ProductPriceHistoryTest extends TestCase
 {
-    public function updatePrice(
-        string $sku,
-        string $price,
-        string $currency = 'BDT'
-    ): void {
-        $sku = trim($sku);
-        $price = $this->normalizePrice($price);
-        $currency = strtoupper(trim($currency));
+    use RefreshDatabase;
 
-        if ($sku === '' || strlen($sku) > 100) {
-            throw new InvalidArgumentException(
-                'SKU must contain between 1 and 100 characters.'
-            );
-        }
+    private ProductPriceHistoryService $service;
 
-        if (! preg_match('/\A[A-Z]{3}\z/', $currency)) {
-            throw new InvalidArgumentException(
-                'Currency must be a three-letter code.'
-            );
-        }
+    protected function setUp(): void
+    {
+        parent::setUp();
 
-        DB::transaction(function () use ($sku, $price, $currency) {
-            $now = now();
-
-            $inserted = DB::table('product_prices')->insertOrIgnore([
-                'sku' => $sku,
-                'price' => $price,
-                'currency' => $currency,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
-
-            $product = DB::table('product_prices')
-                ->where('sku', $sku)
-                ->lockForUpdate()
-                ->first();
-
-            if (! $product) {
-                throw new ModelNotFoundException(
-                    'Unable to retrieve product price.'
-                );
-            }
-
-            if ($inserted > 0) {
-                DB::table('product_price_histories')->insert([
-                    'product_price_id' => $product->id,
-                    'old_price' => null,
-                    'new_price' => $price,
-                    'currency' => $currency,
-                    'changed_at' => $now,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ]);
-
-                return;
-            }
-
-            if (
-                $product->price === $price
-                && $product->currency === $currency
-            ) {
-                return;
-            }
-
-            DB::table('product_price_histories')->insert([
-                'product_price_id' => $product->id,
-                'old_price' => $product->price,
-                'new_price' => $price,
-                'currency' => $currency,
-                'changed_at' => $now,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
-
-            DB::table('product_prices')
-                ->where('id', $product->id)
-                ->update([
-                    'price' => $price,
-                    'currency' => $currency,
-                    'updated_at' => $now,
-                ]);
-        }, attempts: 3);
+        $this->service = app(ProductPriceHistoryService::class);
     }
 
-    public function currentPrice(string $sku): object
+    public function test_it_creates_a_product_price_and_initial_history(): void
     {
-        $product = DB::table('product_prices')
-            ->where('sku', trim($sku))
-            ->first();
+        $this->service->updatePrice('SHOE-001', '2160', 'BDT');
 
-        if (! $product) {
-            throw new ModelNotFoundException(
-                'Product price not found.'
-            );
-        }
+        $this->assertDatabaseHas('product_prices', [
+            'sku' => 'SHOE-001',
+            'price' => '2160.00',
+            'currency' => 'BDT',
+        ]);
 
-        return $product;
+        $this->assertDatabaseHas('product_price_histories', [
+            'old_price' => null,
+            'new_price' => '2160.00',
+            'currency' => 'BDT',
+        ]);
     }
 
-    public function history(string $sku): Collection
+    public function test_it_records_a_price_change(): void
     {
-        $product = DB::table('product_prices')
-            ->where('sku', trim($sku))
-            ->first();
+        $this->service->updatePrice('SHOE-001', '2160');
 
-        if (! $product) {
-            throw new ModelNotFoundException(
-                'Product price not found.'
-            );
-        }
+        $this->service->updatePrice('SHOE-001', '1990');
 
-        return DB::table('product_price_histories')
-            ->where('product_price_id', $product->id)
-            ->orderByDesc('changed_at')
-            ->orderByDesc('id')
-            ->get();
-    }
+        $this->assertDatabaseHas('product_price_histories', [
+            'old_price' => '2160.00',
+            'new_price' => '1990.00',
+            'currency' => 'BDT',
+        ]);
 
-    private function normalizePrice(string $price): string
-    {
-        if (! preg_match('/\A(\d{1,10})(?:\.(\d{1,2}))?\z/', $price, $matches)) {
-            throw new InvalidArgumentException(
-                'Price must be a non-negative decimal with up to two decimal places.'
-            );
-        }
-
-        return $matches[1] . '.' . str_pad(
-            $matches[2] ?? '',
-            2,
-            '0'
+        $this->assertSame(
+            '1990.00',
+            $this->service->currentPrice('SHOE-001')->price
         );
+    }
+
+    public function test_it_does_not_record_an_unchanged_price(): void
+    {
+        $this->service->updatePrice('SHOE-001', '2160');
+        $this->service->updatePrice('SHOE-001', '2160.00');
+
+        $this->assertDatabaseCount('product_price_histories', 1);
+    }
+
+    public function test_it_records_a_currency_change(): void
+    {
+        $this->service->updatePrice('SHOE-001', '2160', 'BDT');
+        $this->service->updatePrice('SHOE-001', '2160', 'USD');
+
+        $this->assertDatabaseHas('product_price_histories', [
+            'old_price' => '2160.00',
+            'new_price' => '2160.00',
+            'currency' => 'USD',
+        ]);
+    }
+
+    public function test_it_returns_price_history_newest_first(): void
+    {
+        $this->service->updatePrice('SHOE-001', '2160');
+        $this->service->updatePrice('SHOE-001', '1990');
+        $this->service->updatePrice('SHOE-001', '1850');
+
+        $history = $this->service->history('SHOE-001');
+
+        $this->assertCount(3, $history);
+        $this->assertSame('1850.00', $history[0]->new_price);
+        $this->assertSame('1990.00', $history[1]->new_price);
+        $this->assertSame('2160.00', $history[2]->new_price);
+    }
+
+    public function test_it_rejects_invalid_price_values(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->service->updatePrice('SHOE-001', '-100');
+    }
+
+    public function test_it_rejects_more_than_two_decimal_places(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->service->updatePrice('SHOE-001', '100.123');
+    }
+
+    public function test_it_rejects_an_invalid_currency_code(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->service->updatePrice('SHOE-001', '100', 'BDT1');
+    }
+
+    public function test_it_throws_when_current_price_does_not_exist(): void
+    {
+        $this->expectException(ModelNotFoundException::class);
+
+        $this->service->currentPrice('UNKNOWN-SKU');
+    }
+
+    public function test_it_throws_when_history_does_not_exist(): void
+    {
+        $this->expectException(ModelNotFoundException::class);
+
+        $this->service->history('UNKNOWN-SKU');
     }
 }
